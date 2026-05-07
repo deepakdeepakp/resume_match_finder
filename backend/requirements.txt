@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+python-multipart
+PyPDF2
+python-docx
+scikit-learn
+nltk
+pymongo
+bcrypt
