@@ -40,19 +40,36 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+SKILL_SECTIONS = {"skills", "experience", "education", "projects", "certifications", "summary", "objective", "technologies", "tools", "languages"}
+
+def boost_important_sections(text: str) -> str:
+    """Repeat skills/experience section content 3x to give it more weight in TF-IDF."""
+    lines = text.splitlines()
+    result = []
+    in_important = False
+    for line in lines:
+        result.append(line)
+        stripped = line.strip().lower().rstrip(':')
+        if stripped in SKILL_SECTIONS:
+            in_important = True
+        elif in_important and stripped == "":
+            in_important = False
+        elif in_important:
+            result.append(line)  # repeat important lines twice extra
+            result.append(line)
+    return "\n".join(result)
+
 def extract_text_from_pdf(file_content: bytes) -> str:
     pdf_reader = PyPDF2.PdfReader(io.BytesIO(file_content))
     text = ""
     for page in pdf_reader.pages:
         text += page.extract_text() or ""
-    return text
+    return boost_important_sections(text)
 
 def extract_text_from_docx(file_content: bytes) -> str:
     doc = docx.Document(io.BytesIO(file_content))
-    text = ""
-    for paragraph in doc.paragraphs:
-        text += paragraph.text + "\n"
-    return text
+    text = "\n".join(p.text for p in doc.paragraphs)
+    return boost_important_sections(text)
 
 _stop_words = None
 
@@ -146,8 +163,8 @@ def calculate_match(resume_text: str, job_description: str) -> dict:
     # weighted blend — coverage + phrase signals dominate
     raw = (s1 * 0.30) + (s2 * 0.20) + (s3 * 0.25) + (s4 * 0.15) + (s5 * 0.10)
 
-    # power curve: spreads mid-range scores apart (e.g. 0.4 vs 0.5 becomes ~48 vs ~57)
-    match_score = round(min(math.pow(raw, 0.7) * 100, 100.0), 2)
+    # aggressive curve — small raw differences become large score gaps
+    match_score = round(min(math.pow(raw, 0.55) * 100, 100.0), 2)
 
     return {
         "match_score": match_score,
