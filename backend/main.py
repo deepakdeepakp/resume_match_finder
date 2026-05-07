@@ -1,4 +1,6 @@
 import io
+import math
+from collections import Counter
 from fastapi import FastAPI, UploadFile, File, Form
 from pydantic import BaseModel
 from fastapi.middleware.cors import CORSMiddleware
@@ -52,20 +54,69 @@ def extract_text_from_docx(file_content: bytes) -> str:
         text += paragraph.text + "\n"
     return text
 
-def preprocess_text(text: str) -> str:
-    text = text.lower()
-    tokens = word_tokenize(text)
-    stop_words = set(stopwords.words('english'))
-    clean_tokens = [word for word in tokens if word.isalpha() and word not in stop_words]
-    return " ".join(clean_tokens)
+_stop_words = None
+
+def get_stop_words() -> set:
+    global _stop_words
+    if _stop_words is None:
+        _stop_words = set(stopwords.words('english'))
+    return _stop_words
+
+def tokenize(text: str) -> list:
+    sw = get_stop_words()
+    return [w for w in word_tokenize(text.lower()) if w.isalpha() and w not in sw and len(w) > 1]
+
+def ngrams(tokens: list, n: int) -> list:
+    return [" ".join(tokens[i:i+n]) for i in range(len(tokens) - n + 1)]
 
 def extract_keywords(text: str) -> set:
-    tokens = word_tokenize(text.lower())
-    stop_words = set(stopwords.words('english'))
-    words = [w for w in tokens if w.isalpha() and w not in stop_words]
-    unigrams = set(words)
-    bigrams = {f"{words[i]} {words[i+1]}" for i in range(len(words) - 1)}
-    return unigrams | bigrams
+    t = tokenize(text)
+    return set(t) | set(ngrams(t, 2)) | set(ngrams(t, 3))
+
+def preprocess_text(text: str) -> str:
+    return " ".join(tokenize(text))
+
+# Signal 1: frequency-weighted keyword coverage
+def sig_keyword_coverage(job_tokens: list, resume_tokens: list) -> float:
+    job_freq = Counter(job_tokens)
+    resume_set = set(resume_tokens)
+    total = sum(job_freq.values())
+    if not total:
+        return 0.0
+    return sum(f for w, f in job_freq.items() if w in resume_set) / total
+
+# Signal 2: unigram TF-IDF cosine
+def sig_tfidf_unigram(cj: str, cr: str) -> float:
+    try:
+        m = TfidfVectorizer(ngram_range=(1,1), sublinear_tf=True).fit_transform([cj, cr])
+        return float(cosine_similarity(m[0:1], m[1:2])[0][0])
+    except Exception:
+        return 0.0
+
+# Signal 3: bigram+trigram TF-IDF cosine — phrase-level match
+def sig_tfidf_phrase(cj: str, cr: str) -> float:
+    try:
+        m = TfidfVectorizer(ngram_range=(2,3), sublinear_tf=True).fit_transform([cj, cr])
+        return float(cosine_similarity(m[0:1], m[1:2])[0][0])
+    except Exception:
+        return 0.0
+
+# Signal 4: Jaccard on unique tokens
+def sig_jaccard(job_tokens: list, resume_tokens: list) -> float:
+    a, b = set(job_tokens), set(resume_tokens)
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+# Signal 5: rare keyword bonus — job keywords that appear rarely in resume penalise more
+def sig_rare_keyword(job_tokens: list, resume_tokens: list) -> float:
+    resume_freq = Counter(resume_tokens)
+    score, total = 0.0, 0
+    for word in set(job_tokens):
+        total += 1
+        count = resume_freq.get(word, 0)
+        score += min(count / 2.0, 1.0)   # cap at 1 per keyword
+    return score / total if total else 0.0
 
 def extract_resume_text(resume: UploadFile, content: bytes) -> str:
     filename = resume.filename.lower()
@@ -76,33 +127,32 @@ def extract_resume_text(resume: UploadFile, content: bytes) -> str:
     raise ValueError("Unsupported file format. Please upload PDF or DOCX.")
 
 def calculate_match(resume_text: str, job_description: str) -> dict:
-    clean_resume = preprocess_text(resume_text)
-    clean_job_desc = preprocess_text(job_description)
+    cj = preprocess_text(job_description)
+    cr = preprocess_text(resume_text)
+    jt = tokenize(job_description)
+    rt = tokenize(resume_text)
+    job_kw = extract_keywords(job_description)
+    res_kw = extract_keywords(resume_text)
 
-    job_keywords = extract_keywords(job_description)
-    resume_keywords = extract_keywords(resume_text)
+    matched = sorted(job_kw & res_kw)
+    missing = sorted(job_kw - res_kw)
 
-    matched_keywords = sorted(job_keywords.intersection(resume_keywords))
-    missing_keywords = sorted(job_keywords.difference(resume_keywords))
+    s1 = sig_keyword_coverage(jt, rt)   # 0-1
+    s2 = sig_tfidf_unigram(cj, cr)      # 0-1
+    s3 = sig_tfidf_phrase(cj, cr)       # 0-1
+    s4 = sig_jaccard(jt, rt)            # 0-1
+    s5 = sig_rare_keyword(jt, rt)       # 0-1
 
-    keyword_match_percent = len(matched_keywords) / len(job_keywords) if job_keywords else 0
+    # weighted blend — coverage + phrase signals dominate
+    raw = (s1 * 0.30) + (s2 * 0.20) + (s3 * 0.25) + (s4 * 0.15) + (s5 * 0.10)
 
-    # TF-IDF cosine similarity — fit per pair for accurate per-resume scoring
-    try:
-        vectorizer = TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True)
-        tfidf_matrix = vectorizer.fit_transform([clean_job_desc, clean_resume])
-        similarity = cosine_similarity(tfidf_matrix[0:1], tfidf_matrix[1:2])[0][0]
-    except ValueError:
-        similarity = 0
-
-    # Weighted blend — amplify spread by squaring keyword ratio
-    raw_score = (similarity * 0.5) + (keyword_match_percent ** 0.85 * 0.5)
-    match_score = round(min(raw_score * 100, 100.0), 2)
+    # power curve: spreads mid-range scores apart (e.g. 0.4 vs 0.5 becomes ~48 vs ~57)
+    match_score = round(min(math.pow(raw, 0.7) * 100, 100.0), 2)
 
     return {
         "match_score": match_score,
-        "matched_keywords": [kw for kw in matched_keywords if len(kw.split()) == 1][:30],
-        "missing_keywords": [kw for kw in missing_keywords if len(kw.split()) == 1][:30],
+        "matched_keywords": [k for k in matched if len(k.split()) == 1][:30],
+        "missing_keywords": [k for k in missing if len(k.split()) == 1][:30],
     }
 
 class AuthRequest(BaseModel):
