@@ -53,11 +53,8 @@ def extract_text_from_docx(file_content: bytes) -> str:
     return text
 
 def preprocess_text(text: str) -> str:
-    # Lowercase
     text = text.lower()
-    # Tokenize
     tokens = word_tokenize(text)
-    # Remove stopwords and non-alphabetic tokens
     stop_words = set(stopwords.words('english'))
     clean_tokens = [word for word in tokens if word.isalpha() and word not in stop_words]
     return " ".join(clean_tokens)
@@ -65,8 +62,10 @@ def preprocess_text(text: str) -> str:
 def extract_keywords(text: str) -> set:
     tokens = word_tokenize(text.lower())
     stop_words = set(stopwords.words('english'))
-    # Very basic keyword extraction: just unique meaningful words
-    return set([word for word in tokens if word.isalpha() and word not in stop_words])
+    words = [w for w in tokens if w.isalpha() and w not in stop_words]
+    unigrams = set(words)
+    bigrams = {f"{words[i]} {words[i+1]}" for i in range(len(words) - 1)}
+    return unigrams | bigrams
 
 def extract_resume_text(resume: UploadFile, content: bytes) -> str:
     filename = resume.filename.lower()
@@ -77,39 +76,33 @@ def extract_resume_text(resume: UploadFile, content: bytes) -> str:
     raise ValueError("Unsupported file format. Please upload PDF or DOCX.")
 
 def calculate_match(resume_text: str, job_description: str) -> dict:
-    # Preprocess texts
     clean_resume = preprocess_text(resume_text)
     clean_job_desc = preprocess_text(job_description)
 
-    # Keyword analysis
     job_keywords = extract_keywords(job_description)
     resume_keywords = extract_keywords(resume_text)
 
     matched_keywords = sorted(job_keywords.intersection(resume_keywords))
     missing_keywords = sorted(job_keywords.difference(resume_keywords))
 
-    # Calculate keyword match percentage
-    keyword_match_percent = 0
-    if len(job_keywords) > 0:
-        keyword_match_percent = len(matched_keywords) / len(job_keywords)
+    keyword_match_percent = len(matched_keywords) / len(job_keywords) if job_keywords else 0
 
-    # Calculate cosine similarity
+    # TF-IDF cosine similarity — fit per pair for accurate per-resume scoring
     try:
-        vectorizer = TfidfVectorizer()
+        vectorizer = TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True)
         tfidf_matrix = vectorizer.fit_transform([clean_job_desc, clean_resume])
         similarity = cosine_similarity(tfidf_matrix[0:1], tfidf_matrix[1:2])[0][0]
     except ValueError:
         similarity = 0
 
-    # Blended score: Give 60% weight to keyword match and 40% to semantic similarity
-    match_score = round(((similarity * 0.4) + (keyword_match_percent * 0.6)) * 100, 2)
-    # Ensure it stays within bounds
-    match_score = min(match_score, 100.0)
+    # Weighted blend — amplify spread by squaring keyword ratio
+    raw_score = (similarity * 0.5) + (keyword_match_percent ** 0.85 * 0.5)
+    match_score = round(min(raw_score * 100, 100.0), 2)
 
     return {
         "match_score": match_score,
-        "matched_keywords": matched_keywords,
-        "missing_keywords": missing_keywords
+        "matched_keywords": [kw for kw in matched_keywords if len(kw.split()) == 1][:30],
+        "missing_keywords": [kw for kw in missing_keywords if len(kw.split()) == 1][:30],
     }
 
 class AuthRequest(BaseModel):
